@@ -163,6 +163,13 @@
     }
   }
 
+  // Like querySelectorAll, but also matches a scope element itself (an added <a> or <img>).
+  function within(scope, selector) {
+    const found = [...scope.querySelectorAll(selector)];
+    if (scope.matches?.(selector)) found.unshift(scope);
+    return found;
+  }
+
   function protectPageIdentity(mark, scope = document) {
     const { handle, name, avatars } = account;
     if (!handle) return;
@@ -170,7 +177,7 @@
       `a[href="/${handle}" i]`, `a[href^="/${handle}?" i]`, `a[href="/${handle}/" i]`,
       `a[href="https://x.com/${handle}" i]`, `a[href="https://twitter.com/${handle}" i]`,
     ].join(',');
-    for (const anchor of scope.querySelectorAll(ownLink)) {
+    for (const anchor of within(scope, ownLink)) {
       const label = text(anchor);
       if (handleFromText(label) === handle) {
         mark(anchor, 'handle');
@@ -192,7 +199,7 @@
         const asset = `pbs.twimg.com/profile_images/${key}/`;
         ownedAvatars.push(`img[src*="${asset}"]`, `img[srcset*="${asset}"]`, `[style*="${asset}"]`);
       }
-      for (const element of scope.querySelectorAll(ownedAvatars.join(','))) mark(element, 'avatar');
+      for (const element of within(scope, ownedAvatars.join(','))) mark(element, 'avatar');
     }
   }
 
@@ -350,51 +357,72 @@
     if (!curtain.isConnected) document.documentElement.append(curtain);
   }
 
-  const dirtyArticles = new Set();
-  let needsFullScan = false;
   let scheduledFrame;
 
-  function applyQueuedChanges() {
+  function applyFullScan() {
     scheduledFrame = undefined;
-    if (needsFullScan) {
-      needsFullScan = false;
-      applyShield();
-    } else {
-      const next = collectMasks(mark => {
-        for (const article of dirtyArticles) {
-          if (article.isConnected) protectPageIdentity(mark, article);
-        }
-      });
-      updateMasks(next, element => {
-        for (let article = element.closest('article'); article; article = article.parentElement?.closest('article')) {
-          if (dirtyArticles.has(article)) return true;
-        }
-        return false;
-      });
-      updateIndicator();
+    applyShield();
+  }
+
+  // Runs inside the MutationObserver callback, so new content is masked before the browser
+  // paints it. It only looks at what changed; the whole-page pass waits for the next frame.
+  function applyChanges(articles, roots, outside) {
+    const next = collectMasks(mark => {
+      for (const article of articles) {
+        if (article.isConnected) protectPageIdentity(mark, article);
+      }
+      for (const root of roots) {
+        if (root.isConnected && !root.closest('article')) protectPageIdentity(mark, root);
+      }
+      if (outside) {
+        const triggers = accountTriggers();
+        for (const trigger of triggers) protectParts(identityParts(trigger), mark);
+        protectMenus(triggers, mark);
+        protectProfile(mark);
+        if (preferences.messages) protectMessages(mark);
+      }
+    });
+    // Only an article's own pass may unmask inside it; elsewhere this pass only adds masks.
+    updateMasks(next, element => {
+      for (let article = element.closest('article'); article; article = article.parentElement?.closest('article')) {
+        if (articles.has(article)) return true;
+      }
+      return false;
+    });
+    if (outside) {
+      protectTitle();
+      protectTitleCount();
     }
-    dirtyArticles.clear();
+    updateIndicator();
   }
 
   function queueChanges(records) {
-    if (!needsFullScan) {
-      for (const record of records) {
-        const { target } = record;
-        const element = target.nodeType === Node.ELEMENT_NODE ? target : target.parentElement;
-        const article = element?.closest('article');
-        const inDrawer = preferences.messages && element?.closest('[data-testid="DMDrawer"]');
-        if (isUnrelatedText(record, element, article)) continue;
-        if (!article || inDrawer) {
-          needsFullScan = true;
-          dirtyArticles.clear();
-          break;
-        }
-        dirtyArticles.add(article);
+    const articles = new Set();
+    const roots = new Set();
+    let outside = false;
+    for (const record of records) {
+      const { target } = record;
+      const element = target.nodeType === Node.ELEMENT_NODE ? target : target.parentElement;
+      const article = element?.closest('article');
+      const inDrawer = preferences.messages && element?.closest('[data-testid="DMDrawer"]');
+      if (isUnrelatedText(record, element, article)) continue;
+      if (article && !inDrawer) {
+        articles.add(article);
+        continue;
       }
+      outside = true;
+      if (!element) continue;
+      const added = record.type === 'childList'
+        ? [...record.addedNodes].filter(node => node.nodeType === Node.ELEMENT_NODE) : [];
+      for (const node of added) roots.add(node);
+      // Text and attribute changes: recheck the surrounding link, where names and handles live.
+      // A pure removal needs no scan: updateMasks drops masks on disconnected elements.
+      const removedOnly = record.type === 'childList' &&
+        [...record.removedNodes].some(node => node.nodeType === Node.ELEMENT_NODE);
+      if (!added.length && !removedOnly) roots.add(element.closest('a') ?? element);
     }
-    if (scheduledFrame === undefined && (needsFullScan || dirtyArticles.size)) {
-      scheduledFrame = requestAnimationFrame(applyQueuedChanges);
-    }
+    if (articles.size || roots.size || outside) applyChanges(articles, roots, outside);
+    if (outside && scheduledFrame === undefined) scheduledFrame = requestAnimationFrame(applyFullScan);
   }
 
   function isUnrelatedText(record, element, article) {
@@ -411,8 +439,6 @@
     observer.disconnect();
     if (scheduledFrame !== undefined) cancelAnimationFrame(scheduledFrame);
     scheduledFrame = undefined;
-    needsFullScan = false;
-    dirtyArticles.clear();
     if (preferences.enabled) {
       observer.observe(document, {
         subtree: true,
