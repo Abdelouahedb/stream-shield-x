@@ -28,15 +28,20 @@ To change the shortcuts, open `edge://extensions/shortcuts` or `chrome://extensi
 
 The extension has three parts that share one settings object stored in `chrome.storage.local`.
 
-```
-popup (popup.html / popup.js)        background (background.js)
-  edits settings                        keyboard shortcuts, toolbar badge
-          \                                   /
-           └──── chrome.storage.local ───────┘
-                          │  change events
-                          ▼
-            content script on x.com (shield.js + shield.css)
-              finds your identity on the page and marks it
+```mermaid
+flowchart TB
+  popup["Popup<br/>popup.html · popup.js<br/><i>edits settings</i>"]
+  bg["Background<br/>background.js<br/><i>shortcuts, toolbar badge</i>"]
+  store[("chrome.storage.local<br/>one settings object")]
+  subgraph tab["Every open X tab"]
+    shield["shield.js + shield.css<br/><i>content script: finds your identity and marks it</i>"]
+    title["title.js<br/><i>page script: keeps the count out of the tab title</i>"]
+  end
+  popup -- writes --> store
+  bg -- writes --> store
+  store -- change events --> shield
+  store -- change events --> bg
+  shield -- "sets data-xss-title-count" --> title
 ```
 
 Any change, from the popup or a shortcut, is written to storage. Every open X tab listens for storage changes and re-applies itself immediately, so there's no reload and no message passing to get wrong.
@@ -45,6 +50,22 @@ Any change, from the popup or a shortcut, is written to storage. Every open X ta
 
 The content script runs at `document_start`, before X draws anything. Until the saved settings have been read, `shield.css` keeps the page body invisible. This closes the gap where your name could flash on screen for a frame while the page loads.
 
+```mermaid
+sequenceDiagram
+  participant B as Browser
+  participant S as shield.js
+  participant C as shield.css
+  participant St as chrome.storage
+  B->>C: document_start: body hidden (no data-xss-ready yet)
+  B->>S: document_start: script runs
+  S->>St: read saved settings
+  Note over B: X starts drawing, but nothing is visible
+  St-->>S: settings
+  S->>S: start watching the page, mark your name, handle, photo
+  S->>B: set data-xss-ready on html
+  C-->>B: body shown, already covered
+```
+
 ### 2. Finding which account is yours
 
 X doesn't label "this is you", so the shield works it out from the page in order of reliability:
@@ -52,6 +73,16 @@ X doesn't label "this is you", so the shield works it out from the page in order
 1. **The account switcher** in the sidebar (and its newer menu-button version). Its avatar `alt` text and the `@handle` text inside it identify the signed-in account.
 2. **The Profile link** in the navigation, whose `href` is `/yourhandle`.
 3. **A fallback handle** you can enter in the popup, for layouts where both of the above fail.
+
+```mermaid
+flowchart LR
+  A{"Account switcher<br/>in the sidebar?"} -- found --> H["Handle, display name,<br/>photo ID"]
+  A -- missing --> P{"Profile link<br/>in the nav?"}
+  P -- found --> H2["Handle from its href"]
+  P -- missing --> F{"Fallback handle<br/>set in the popup?"}
+  F -- yes --> H3["That handle"]
+  F -- no --> N["Keep the last handle found<br/>on this page, if any"]
+```
 
 From the account switcher it also learns your **display name** (the text that sits beside the handle) and the ID of your **profile photo** from its `pbs.twimg.com/profile_images/<id>/` URL. The photo ID lets it recognise your avatar anywhere on the page, even where it isn't linked to your profile.
 
@@ -67,6 +98,36 @@ Once it knows your handle, name and photo ID, the shield scans the page for:
 - your handle in the tab title, which is swapped for `Profile / X`, plus the leading `(3)` unread count
 
 The tab title is the one thing the shield has to change rather than mark. Signed-in X watches its own `<title>` and puts the `(3)` count straight back in front of any title it finds, so stripping the count from outside only starts a rewrite war that freezes the tab. Instead, `title.js` runs in the page itself and takes the count out of X's own title writes while counts are covered. If that ever stops working, `shield.js` strips a given title at most once and then leaves it.
+
+```mermaid
+sequenceDiagram
+  participant X as X's own code
+  participant T as title.js (in the page)
+  participant D as document.title
+  Note over T: Active only while html has data-xss-title-count
+  X->>T: document.title = "(3) Home / X"
+  T->>T: drop the leading "(3) "
+  alt title already reads "Home / X"
+    T-->>X: write nothing, so X's watcher has nothing to answer
+  else title differs
+    T->>D: "Home / X"
+  end
+```
+
+Without `title.js`, the old fix fought X for the title and never won:
+
+```mermaid
+sequenceDiagram
+  participant S as shield.js
+  participant D as document.title
+  participant X as X's title watcher
+  loop until the tab freezes
+    S->>D: "Home / X"
+    D-->>X: title changed
+    X->>D: "(3) Home / X"
+    D-->>S: title changed
+  end
+```
 
 Other people's names and posts are left alone. The shield always marks the **smallest** element that contains the text, so it covers `@yourhandle` and not the whole post around it.
 
@@ -86,7 +147,29 @@ All covered elements also get `user-select: none`, so a stray drag or copy can't
 
 ### 5. Keeping up with X
 
-X is a single-page app that constantly adds, removes and recycles elements as you scroll and navigate. The shield watches the document with a `MutationObserver` (only while it's on) and re-runs on every change, plus on in-app navigation and back/forward cache restores. Each pass builds the new set of marked elements, then only touches elements whose state actually changed, so nothing flickers and X's own rendering isn't disturbed.
+X is a single-page app that constantly adds, removes and recycles elements as you scroll and navigate. The shield watches the document with a `MutationObserver` (only while it's on), plus in-app navigation and back/forward cache restores. Each pass builds the new set of marked elements, then only touches elements whose state actually changed, so nothing flickers and X's own rendering isn't disturbed.
+
+Work is split in two so new posts are covered before they are painted without slowing X down:
+
+```mermaid
+flowchart TB
+  M["X changes the page"] --> Q["MutationObserver callback<br/>(runs before paint)"]
+  Q --> L{"More than 50 passes<br/>before the browser<br/>got to run a task?"}
+  L -- yes --> R["Stop answering now,<br/>leave it to the next frame"]
+  L -- no --> C{"Where did it change?"}
+  C -- "text that can't be you" --> I["Ignore"]
+  C -- "inside a post" --> A["Rescan just that post"]
+  C -- "outside posts" --> O["Rescan new elements,<br/>account menu, profile header"]
+  C -- "the tab title" --> TT["Cover a title naming you"]
+  A --> U["Add or remove mask attributes<br/>only where they changed"]
+  O --> U
+  TT --> U
+  O --> F["Next animation frame:<br/>full page scan, counts,<br/>tab title count"]
+  TT --> F
+  R --> F
+```
+
+The 50-pass limit is a safety valve: if a page ever answers each of the shield's changes with one of its own, the shield hands over to the next frame instead of locking the tab.
 
 ### 6. Overlays that X can't touch
 
