@@ -66,6 +66,8 @@ Once it knows your handle, name and photo ID, the shield scans the page for:
 - notification and message counts in the navigation, and the body of the messages drawer
 - your handle in the tab title, which is swapped for `Profile / X`, plus the leading `(3)` unread count
 
+The tab title is the one thing the shield has to change rather than mark. Signed-in X watches its own `<title>` and puts the `(3)` count straight back in front of any title it finds, so stripping the count from outside only starts a rewrite war that freezes the tab. Instead, `title.js` runs in the page itself and takes the count out of X's own title writes while counts are covered. If that ever stops working, `shield.js` strips a given title at most once and then leaves it.
+
 Other people's names and posts are left alone. The shield always marks the **smallest** element that contains the text, so it covers `@yourhandle` and not the whole post around it.
 
 Each match gets one attribute, for example `data-xss-mask="handle"`. The shield never removes or edits X's elements; it only adds and removes that attribute, so turning it off leaves the page exactly as it was.
@@ -107,6 +109,7 @@ Check your X tab and the account menu before every stream.
 | `manifest.json` | Extension manifest (Manifest V3), shortcuts and permissions |
 | `settings.js` | Default settings and validation, shared by every part |
 | `shield.js` | Content script: finds your identity and marks it |
+| `title.js` | Page script: keeps the unread count out of X's own tab title writes |
 | `shield.css` | The three cover styles and the startup cover |
 | `background.js` | Keyboard shortcuts and the toolbar badge |
 | `popup.html`, `popup.css`, `popup.js` | The popup with the live preview |

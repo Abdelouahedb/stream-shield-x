@@ -5,7 +5,7 @@ import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 RUNTIME = [
-    'manifest.json', 'settings.js', 'shield.js', 'shield.css', 'background.js',
+    'manifest.json', 'settings.js', 'shield.js', 'title.js', 'shield.css', 'background.js',
     'popup.html', 'popup.css', 'popup.js',
 ]
 

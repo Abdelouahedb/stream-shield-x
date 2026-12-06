@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Stream Shield for X",
-  "version": "2.1.2",
+  "version": "2.1.3",
   "description": "Hide, blur or redact your name, @handle and avatar on X while screen sharing.",
   "permissions": ["storage"],
   "background": {
@@ -43,6 +43,12 @@
       "css": ["shield.css"],
       "js": ["settings.js", "shield.js"],
       "run_at": "document_start"
+    },
+    {
+      "matches": ["https://x.com/*", "https://twitter.com/*"],
+      "js": ["title.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
     }
   ]
 }

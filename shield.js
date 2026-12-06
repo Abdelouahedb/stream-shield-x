@@ -232,10 +232,28 @@
     }
   }
 
+  // title.js strips the count from X's own title writes while the root carries this attribute.
+  const titleCountAttribute = 'data-xss-title-count';
+  let strippedTitle;
   function protectTitleCount() {
-    if (!preferences.enabled || !preferences.counts) return;
-    const stripped = document.title.replace(/^\(\d+\+?\)\s*/, '');
-    if (stripped !== document.title) document.title = stripped;
+    const root = document.documentElement;
+    const hide = preferences.enabled && preferences.counts;
+    if (hide !== root.hasAttribute(titleCountAttribute)) {
+      root.toggleAttribute(titleCountAttribute, hide);
+      // Rewriting the same title makes X put its count back in front of it.
+      if (!hide) document.title = document.title;
+    }
+    if (!hide) {
+      strippedTitle = undefined;
+      return;
+    }
+    const title = document.title;
+    const stripped = title.replace(/^\(\d+\+?\)\s*/, '');
+    // X puts the count straight back onto any title. If title.js didn't catch that, the same
+    // title is here again: leave it, because stripping it again would never end.
+    if (stripped === title || title === strippedTitle) return;
+    strippedTitle = title;
+    document.title = stripped;
   }
 
   function protectTitle() {
@@ -366,7 +384,7 @@
 
   // Runs inside the MutationObserver callback, so new content is masked before the browser
   // paints it. It only looks at what changed; the whole-page pass waits for the next frame.
-  function applyChanges(articles, roots, outside) {
+  function applyChanges(articles, roots, outside, titleChanged) {
     const next = collectMasks(mark => {
       for (const article of articles) {
         if (article.isConnected) protectPageIdentity(mark, article);
@@ -389,20 +407,41 @@
       }
       return false;
     });
-    if (outside) {
-      protectTitle();
-      protectTitleCount();
-    }
+    // Covering a title that names you settles in one write, so it can happen before paint. The
+    // unread count waits for the next frame: X answers every title write within this same pass.
+    if (outside || titleChanged) protectTitle();
     updateIndicator();
   }
 
+  // Changes the shield answers before paint, counted until the browser gets to run a task.
+  // A page that answers each of our changes with one of its own would otherwise keep this
+  // callback going forever and freeze the tab; past the limit, the next frame takes over.
+  const syncPassLimit = 50;
+  let syncPasses = 0;
+  let syncPassReset;
+
   function queueChanges(records) {
+    if (syncPassReset === undefined) {
+      syncPassReset = setTimeout(() => {
+        syncPasses = 0;
+        syncPassReset = undefined;
+      });
+    }
+    if (++syncPasses > syncPassLimit) {
+      if (scheduledFrame === undefined) scheduledFrame = requestAnimationFrame(applyFullScan);
+      return;
+    }
     const articles = new Set();
     const roots = new Set();
     let outside = false;
+    let titleChanged = false;
     for (const record of records) {
       const { target } = record;
       const element = target.nodeType === Node.ELEMENT_NODE ? target : target.parentElement;
+      if (element?.localName === 'title') {
+        titleChanged = true;
+        continue;
+      }
       const article = element?.closest('article');
       const inDrawer = preferences.messages && element?.closest('[data-testid="DMDrawer"]');
       if (isUnrelatedText(record, element, article)) continue;
@@ -421,8 +460,8 @@
         [...record.removedNodes].some(node => node.nodeType === Node.ELEMENT_NODE);
       if (!added.length && !removedOnly) roots.add(element.closest('a') ?? element);
     }
-    if (articles.size || roots.size || outside) applyChanges(articles, roots, outside);
-    if (outside && scheduledFrame === undefined) scheduledFrame = requestAnimationFrame(applyFullScan);
+    if (articles.size || roots.size || outside || titleChanged) applyChanges(articles, roots, outside, titleChanged);
+    if ((outside || titleChanged) && scheduledFrame === undefined) scheduledFrame = requestAnimationFrame(applyFullScan);
   }
 
   function isUnrelatedText(record, element, article) {
